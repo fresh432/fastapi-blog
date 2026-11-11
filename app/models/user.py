@@ -17,3 +17,4 @@ class User(Base):
     bio = Column(Text, nullable=True)
     role = Column(String(20), default="user", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    token_ver = Column(Integer, default=1, nullable=False)

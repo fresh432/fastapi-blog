@@ -26,4 +26,10 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在或凭证已失效")
 
+    version = payload.get("ver")
+    if not version:
+        raise HTTPException(status_code=401, detail="Token中无凭证版本")
+    if version != user.token_ver:
+        raise HTTPException(status_code=401, detail="用户不存在或凭证已失效")
+
     return user
