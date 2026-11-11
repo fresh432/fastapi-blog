@@ -12,9 +12,10 @@ from app.database import get_db
 from app.models import User
 from app.auth import verify_password, get_password_hash, create_access_token, create_refresh_token, decode_token, token_hash
 from app.core.dependencies import get_current_user
-from app.core.config import settings
 from app.core.cache import redis_client
 from app.core.limiter import limiter
+from app.core import clock
+from app.services.auth_cache import store_refresh_token, refresh_token_exists, delete_refresh_token, mark_token_used, get_token_used_time, save_retry_pair, load_retry_pair
 
 import logging
 import time
@@ -86,6 +87,30 @@ def _clear_login_fail(username: str):
     except Exception:
         pass
 
+# ========== 重放检测 ==========
+def _check_token_status(token: str):
+    """检查令牌状态"""
+    used_ts = get_token_used_time(token)
+    if used_ts is not None:
+        if clock.now() - int(used_ts) < 3:
+            return "IS_RETRY"
+        else:
+            return "IS_REPLAY"
+    else:
+        return "IS_INVALID"
+
+def _handle_replay_attack(user: User, db: Session):
+    """重放攻击惩罚: 原子自增token版本号, 吊销该用户全部访问/刷新令牌"""
+    row = db.query(User).filter(User.id == user.id).update(
+        {User.token_ver: User.token_ver + 1},
+        synchronize_session=False
+    )
+    if row == 0:
+        logger.error(f"重放惩罚失效: 用户 {user.username} 不存在, 令牌版本未自增")
+        return
+    db.commit()
+    logger.warning(f"检测到重放攻击, 用户 {user.username} 全部令牌已吊销")
+
 # ========== Pydantic 模型 ==========
 
 from pydantic import BaseModel, Field, field_validator
@@ -152,13 +177,12 @@ def login_for_access_token(
         )
 
     _clear_login_fail(form_data.username)
-    access_token = create_access_token(data={"sub": user.username, "type": "access"})
-    refresh_token = create_refresh_token(data={"sub": user.username, "type": "refresh"})
-    try:
-        refresh_token_key = token_hash(refresh_token)
-        redis_client.setex(f"refresh_token:{refresh_token_key}", settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, "1")
-    except Exception as e:
-        logger.warning(f"刷新令牌存储失败(Redis异常, 已跳过): {e}")
+
+    access_token = create_access_token(data={"sub": user.username, "type": "access", "ver": user.token_ver})
+    refresh_token = create_refresh_token(data={"sub": user.username, "type": "refresh", "ver": user.token_ver})
+
+    refresh_token_key = token_hash(refresh_token)
+    store_refresh_token(refresh_token_key)
 
     return {
         "access_token": access_token,
@@ -174,6 +198,7 @@ def refresh_token(
         db: Session = Depends(get_db)
 ):
     """使用刷新令牌获取新访问令牌"""
+    # 判断刷新令牌是否有效
     token = auth_token.removeprefix("Bearer ").strip()
     if not token:
         raise HTTPException(status_code=401, detail="刷新令牌为空")
@@ -185,24 +210,43 @@ def refresh_token(
     user = db.query(User).filter(User.username == payload["sub"]).first()
     if not user:
         raise HTTPException(status_code=401, detail="刷新令牌无效, 请重新登录")
-    try:
-        token_key = token_hash(token)
-        old_value = redis_client.set(f"refresh_token:{token_key}", "used", ex=10, get=True)
-    except Exception as e:
-        logger.warning(f"刷新令牌获取失败(Redis异常, 已跳过): {e}")
-        raise HTTPException(status_code=500, detail="服务器错误, 请重新登录")
-    if old_value != "1":
+    ver = payload.get("ver")
+    if ver is None:
+        raise HTTPException(status_code=401, detail="刷新令牌无效, 请重新登录")
+    if ver != user.token_ver:
         raise HTTPException(status_code=401, detail="刷新令牌无效, 请重新登录")
 
-    access_token = create_access_token(data={"sub": payload["sub"], "type": "access"})
-    new_refresh_token = create_refresh_token(data={"sub": payload["sub"], "type": "refresh"})
+    # 判断刷新令牌是否使用过
+    token_key = token_hash(token)
+    status = _check_token_status(token_key)
 
-    try:
-        new_refresh_token_key = token_hash(new_refresh_token)
-        redis_client.setex(f"refresh_token:{new_refresh_token_key}", settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, "1")
-    except Exception as e:
-        logger.warning(f"刷新令牌存储失败: {e}")
-        raise HTTPException(status_code=500, detail="服务器错误, 请重新登录")
+    # 网络抖动重放
+    if status == "IS_RETRY":
+        retry_data = load_retry_pair(token_key)
+        if retry_data is None:
+            raise HTTPException(status_code=401, detail="刷新令牌已使用, 请重新登录")
+        return {
+            "access_token": retry_data["at"],
+            "refresh_token": retry_data["rt"],
+            "token_type": "bearer"
+        }
+    # 重放攻击
+    elif status == "IS_REPLAY":
+        _handle_replay_attack(user, db)
+        raise HTTPException(status_code=401, detail="刷新令牌已使用, 请重新登录")
+
+    # 判断刷新令牌是否有效
+    if not refresh_token_exists(token_key):
+        raise HTTPException(status_code=401, detail="刷新令牌无效, 请重新登录")
+
+    access_token = create_access_token(data={"sub": payload["sub"], "type": "access", "ver": payload["ver"]})
+    new_refresh_token = create_refresh_token(data={"sub": payload["sub"], "type": "refresh", "ver": payload["ver"]})
+
+    new_refresh_token_key = token_hash(new_refresh_token)
+    store_refresh_token(new_refresh_token_key)
+    mark_token_used(token_key, str(int(clock.now())))
+    save_retry_pair(token_key, access_token, new_refresh_token)
+    delete_refresh_token(token_key)
 
     return {
         "access_token": access_token,
@@ -243,13 +287,12 @@ def login(user: UserCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     _clear_login_fail(user.username)
-    access_token = create_access_token(data={"sub": db_user.username, "type": "access"})
-    refresh_token = create_refresh_token(data={"sub": db_user.username, "type": "refresh"})
-    try:
-        refresh_token_key = token_hash(refresh_token)
-        redis_client.setex(f"refresh_token:{refresh_token_key}", settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60, "1")
-    except Exception as e:
-        logger.warning(f"刷新令牌存储失败(Redis异常, 已跳过): {e}")
+
+    access_token = create_access_token(data={"sub": db_user.username, "type": "access", "ver": db_user.token_ver})
+    refresh_token = create_refresh_token(data={"sub": db_user.username, "type": "refresh", "ver": db_user.token_ver})
+
+    refresh_token_key = token_hash(refresh_token)
+    store_refresh_token(refresh_token_key)
 
     return {
         "access_token": access_token,
@@ -270,9 +313,8 @@ def logout(auth_token: str = Header(..., description="Bearer + 刷新令牌, 例
         raise HTTPException(status_code=401, detail="令牌类型错误, 登出失败")
     try:
         token_key = token_hash(token)
-        redis_client.delete(f"refresh_token:{token_key}")
-    except Exception as e:
-        logger.warning(f"刷新令牌删除失败(Redis异常, 已跳过): {e}")
+        delete_refresh_token(token_key)
+    except Exception:
         raise HTTPException(status_code=500, detail="登出失败, 服务端会话清除失败, 本地令牌将在短时间内自动失效")
     return {"detail": "登出成功"}
 
