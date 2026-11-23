@@ -6,13 +6,17 @@ import json
 import logging
 from typing import List, Dict, Optional
 
+import redis
+from redis import WatchError
+
 from app.core.cache import redis_client
 
 logger = logging.getLogger(__name__)
-AGENT_MEMORY_KEY = "agent:thread:{thread_id}"
+AGENT_MEMORY_KEY = "agent:thread:{user_id}:{thread_id}"
 TTL_SECONDS = 86400 # 24小时过期
 MAX_HISTORY = 20
 MAX_TOKENS = 4000   # Agent 上下文更宽, Token 上限更高
+MAX_RETRIES = 3
 
 def _estimate_tokens(text: str) -> int:
     """粗略估算 Token 数 (同 chat_history.py) """
@@ -103,35 +107,44 @@ def _sanitize_history(history: List[Dict]) -> List[Dict]:
         cleaned.append(m)
     return cleaned
 
-def save_memory(thread_id: str, messages:list):
+def save_memory(user_id: str, thread_id: str, messages:list):
     """保存 Agent 对话状态到 Redis (序列化规范化 + 清洗 + Token截断) """
     try:
-        key = AGENT_MEMORY_KEY.format(thread_id=thread_id)
-        history = [_serialize_message(m) for m in messages[-MAX_HISTORY:]]
+        key = AGENT_MEMORY_KEY.format(user_id=user_id, thread_id=thread_id)
+        with redis_client.pipeline() as pipe:
+            for attempt in range(MAX_RETRIES):
+                try:
+                    pipe.watch(key)
+                    old_history = json.loads(pipe.get(key) or "[]")
+                    history = old_history + messages
+                    history = [_serialize_message(m) for m in history[-MAX_HISTORY:]]
 
-        # 丢弃不完整tool对, 防止截断把tool对拦截切断后存下半残记录
-        history = _sanitize_history(history)
+                    # 丢弃不完整tool对, 防止截断把tool对拦截切断后存下半残记录
+                    history = _sanitize_history(history)
 
-        # Token 截断: 从最早消息删除
-        total_tokens = sum(_estimate_tokens(m.get("content", "")) for m in history)
-        while total_tokens > MAX_TOKENS and len(history) > 1:
-            removed = history.pop(0)
-            total_tokens -= _estimate_tokens(removed.get("content", ""))
+                    # Token 截断: 从最早消息删除
+                    total_tokens = sum(_estimate_tokens(m.get("content", "")) for m in history)
+                    while total_tokens > MAX_TOKENS and len(history) > 1:
+                        removed = history.pop(0)
+                        total_tokens -= _estimate_tokens(removed.get("content", ""))
 
-        # 截断可能再次切断tool对, 收尾再清洗一次
-        history = _sanitize_history(history)
-
-        try:
-            redis_client.setex(key, TTL_SECONDS, json.dumps(history))
-        except Exception as e:
-            logger.warning(f"保存Agent记忆失败(已降级, 本次不持久化): thread={thread_id}, 原因: {e}")
+                    # 截断可能再次切断tool对, 收尾再清洗一次
+                    history = _sanitize_history(history)
+                    pipe.multi()
+                    pipe.setex(key, TTL_SECONDS, json.dumps(history))
+                    pipe.execute()
+                    break
+                except redis.WatchError:
+                    if attempt == MAX_RETRIES - 1:
+                        logger.error(f"保存Agent记忆失败(已达到最大重试次数, 本次不持久化): thread={thread_id}")
+                    continue
     except Exception as e:
         logger.error(f"保存Agent记忆本地处理异常(已降级, 本次不持久化): thread={thread_id}, 原因: {e}")
 
-def load_memory(thread_id: str) -> List[Dict[str, str]]:
+def load_memory(user_id: str, thread_id: str) -> List[Dict[str, str]]:
     """从 Redis 加载 Agent 对话状态 (重放前清洗不完整tool对) """
     try:
-        key = AGENT_MEMORY_KEY.format(thread_id=thread_id)
+        key = AGENT_MEMORY_KEY.format(user_id=user_id, thread_id=thread_id)
         data = redis_client.get(key)
         if data:
             return _sanitize_history(json.loads(data))
@@ -139,10 +152,10 @@ def load_memory(thread_id: str) -> List[Dict[str, str]]:
         logger.warning(f"加载Agent记忆失败(降级为空记忆): thread={thread_id}, 原因: {e}")
     return []
 
-def clear_memory(thread_id: str):
+def clear_memory(user_id: str, thread_id: str):
     """清空指定 thread 的记忆 (带异常捕获) """
     try:
-        key = AGENT_MEMORY_KEY.format(thread_id=thread_id)
+        key = AGENT_MEMORY_KEY.format(user_id=user_id, thread_id=thread_id)
         redis_client.delete(key)
     except Exception as e:
         logger.warning(f"清空Agent记忆失败(已降级, 跳过): thread={thread_id}, 原因: {e}")

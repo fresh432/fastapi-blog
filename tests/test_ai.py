@@ -3,7 +3,7 @@ AI模块单元测试（fixture版 + mock外部依赖）
 """
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 @pytest.fixture
 def mock_llm(monkeypatch):
@@ -93,4 +93,27 @@ class TestAIAgent:
             "thread_id": "test_thread"
         })
         assert response.status_code == 401
+
+    @patch("app.routers.ai.graph.invoke")
+    def test_agent_passes_model_and_temperature_to_graph(self, mock_graph_invoke, client, auth_headers):
+        """测试接口是否正确将 model 和 temperature 传递给 Agent 状态"""
+
+        mock_response = MagicMock()
+        mock_response.content = "模拟的 Agent 回复"
+        mock_graph_invoke.return_value = {"messages": [mock_response]}
+
+        payload = {
+            "messages": [{"role": "user", "content": "你好"}],
+            "model": "gpt-4o-mini",
+            "temperature": 0.85,
+            "thread_id": "test_thread",
+            "clear_memory": False
+        }
+
+        response = client.post("/ai/agent", json=payload, headers=auth_headers)
+
+        assert response.status_code == 200
+        called_state = mock_graph_invoke.call_args[0][0]
+        assert called_state["model"] == "gpt-4o-mini"
+        assert called_state["temperature"] == 0.85
 

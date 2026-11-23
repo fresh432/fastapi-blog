@@ -363,12 +363,13 @@ async def agent_chat(
 
     # 构建消息列表
     messages = []
+    history = []
 
     if request.thread_id:
         if request.clear_memory:
-            clear_memory(request.thread_id)
+            clear_memory(current_user.id, request.thread_id)
         else:
-            history = load_memory(request.thread_id)
+            history = load_memory(current_user.id, request.thread_id)
             messages.extend(history)
 
     # 添加本次消息
@@ -381,7 +382,9 @@ async def agent_chat(
             run_in_threadpool(
                 lambda: graph.invoke({
                     "messages": messages,
-                    "iteration_count": 0
+                    "iteration_count": 0,
+                    "model": model,
+                    "temperature": request.temperature,
                 })
             ),
             timeout=60.0
@@ -391,7 +394,8 @@ async def agent_chat(
 
         # 保存完整对话到 Redis
         if request.thread_id:
-            save_memory(request.thread_id, result["messages"])
+            new_msgs = result["messages"][len(history):]
+            save_memory(current_user.id, request.thread_id, new_msgs)
 
         return AgentResponse(
             content=content,
@@ -414,12 +418,13 @@ async def agent_chat_stream(
 
     # 构建消息列表 (同非流式)
     messages = []
+    history = []
 
     if request.thread_id:
         if request.clear_memory:
-            clear_memory(request.thread_id)
+            clear_memory(current_user.id, request.thread_id)
         else:
-            history = load_memory(request.thread_id)
+            history = load_memory(current_user.id, request.thread_id)
             messages.extend(history)
 
     for m in request.messages:
@@ -453,7 +458,8 @@ async def agent_chat_stream(
 
         # 保存到 Redis
         if request.thread_id:
-            save_memory(request.thread_id, all_messages)
+            new_msgs = all_messages[len(history):]
+            save_memory(current_user.id, request.thread_id, new_msgs)
 
     return StreamingResponse(
         _stream(),

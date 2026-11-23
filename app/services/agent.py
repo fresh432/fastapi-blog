@@ -94,17 +94,18 @@ tool_node = ToolNode(tools)
 class AgentState(TypedDict):
     messages: Annotated[list, operator.add]
     iteration_count: int
-
-llm = ChatOpenAI(
-    base_url=settings.LLM_BASE_URL,
-    api_key=settings.LLM_API_KEY,
-    model=settings.LLM_MODEL,
-    temperature=0.3,
-)
-llm_with_tools = llm.bind_tools(tools)
+    model: str
+    temperature: float
 
 def agent_node(state: AgentState):
     """Agent 思考节点（增加迭代计数）"""
+    llm = ChatOpenAI(
+        base_url=settings.LLM_BASE_URL,
+        api_key=settings.LLM_API_KEY,
+        model=state.get("model", settings.LLM_MODEL),
+        temperature=state.get("temperature", 0.3),
+    )
+    llm_with_tools = llm.bind_tools(tools)
     response = llm_with_tools.invoke(state["messages"])
     return {
         "messages": [response],
