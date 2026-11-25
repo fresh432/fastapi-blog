@@ -9,8 +9,10 @@ services:
       - .:/app
       - ./chroma_db:/app/chroma_db
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
@@ -36,6 +38,12 @@ services:
       --log_queries_not_using_indexes=ON
     volumes:
       - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: [ "CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${DB_PASSWORD}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 40s
 
   redis:
     image: redis:7-alpine
@@ -54,6 +62,11 @@ services:
       --maxmemory-policy allkeys-lru
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   mysql_data:
