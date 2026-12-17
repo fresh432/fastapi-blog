@@ -19,7 +19,7 @@ class Article(Base):
     status = Column(String(20), default="published")
     version = Column(Integer, default=0, nullable=False) # 乐观锁版本号
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True),onupdate=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
         Index('idx_author_status', 'author', 'status'),

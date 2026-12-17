@@ -3,6 +3,8 @@ from fastapi.params import Depends
 from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from openai import APIError, APITimeoutError
+from sqlalchemy.orm import Session
+
 import json
 import traceback
 import os
@@ -10,18 +12,24 @@ import uuid
 import re
 import asyncio
 import copy
+import hashlib
+import logging
 
 from app.services.agent_memory import save_memory, load_memory, clear_memory
 from app.services.agent import graph
-from app.services.rag import process_document, hybrid_search, UPLOAD_DIR
+from app.services.rag import process_document, hybrid_search, UPLOAD_DIR, delete_stale_versions
 from app.schemas.ai import ChatRequest, ChatResponse, SummarizeResponse, SummarizeRequest, AgentRequest, AgentResponse
 from app.services.llm import get_llm_client
 from app.services.chat_history import get_history, add_to_history, clear_history
+from app.services.document_registry import document_status, begin_indexing, mark_indexed
 from app.core.dependencies import get_current_user
-from app.models import User
+from app.database import get_db
+from app.models import User, DocumentMeta
 from app.core.config import settings
 
 router = APIRouter(prefix="/ai", tags=["AI"])
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE = 5 * 1024 * 1024 # 5MB
 
@@ -230,7 +238,8 @@ async def summarize_article(request: SummarizeRequest):
 @router.post("/upload")
 async def upload_document(
         file: UploadFile = File(...),
-        current_user: User = Depends(get_current_user)
+        current_user: User = Depends(get_current_user),
+        db: Session = Depends(get_db)
 ):
     """上传文档到知识库 (支持 txt/md, 限制5MB) """
     # 限制文件类型# 限制文件类型 (filename客户端可控: 先判空防500, 再拒绝路径穿越, 最后验扩展名)
@@ -256,21 +265,67 @@ async def upload_document(
     except UnicodeError:
         raise HTTPException(status_code=400, detail="文件内容必须是UTF-8编码的文本")
 
-    # 保存文件
-    ext = os.path.splitext(file.filename)[1]
-    save_name = f"{current_user.username}_{uuid.uuid4().hex[:8]}{ext}"
-    file_path = os.path.join(UPLOAD_DIR, save_name)
+    content_hash = hashlib.sha256(content).hexdigest()
+    verdict = document_status(file.filename, content_hash, db)
 
+    if verdict["status"] == "unchanged":
+        raise HTTPException(status_code=409, detail=f"文件内容未变化，无需上传，filename: {file.filename}")
+    if verdict["status"] == "busy":
+        raise HTTPException(status_code=409, detail=f"文件正在处理，请稍后再试，filename: {file.filename}")
+    if verdict["status"] == "conflict":
+        raise HTTPException(status_code=409, detail=f"该内容已存在于文件 {verdict['owner']}，请直接修改那一份")
+
+    # 开启文档记录
+    try:
+        row = begin_indexing(verdict, db, file.filename, content_hash, content, current_user.id)
+        doc_id = row["id"]
+        old_hash = row["old_hash"]
+    except IntegrityError:
+        db.rollback()  # 并发：别人刚插了同名/同内容
+        raise HTTPException(409, "该文件或内容刚被其他请求写入，请稍后重试")
+    except Exception:
+        db.rollback()
+        raise HTTPException(500, "创建文档记录失败")
+
+    # 保存文件
+    ext = os.path.splitext(file.filename)[1].lower()
+    file_path = os.path.join(UPLOAD_DIR, f"{doc_id}{ext}")
     with open(file_path, "wb") as f:
         f.write(content)
 
     # 处理文档 (切分+Embedding+存储)
     try:
-        chunk_count = process_document(file_path)
+        chunk_count = await run_in_threadpool(
+            process_document, file_path, content_hash, str(doc_id), file.filename
+        )
+        await run_in_threadpool(delete_stale_versions, str(doc_id), content_hash)
     except Exception as e:
-        # 处理失败时清理已落盘文件, 避免磁盘残留
-        os.remove(file_path)
-        raise HTTPException(status_code=500, detail=f"文档处理失败: {e}")
+        try:
+            await run_in_threadpool(delete_stale_versions, str(doc_id), old_hash)  # insert 时是 ""
+        except Exception:
+            logger.warning("向量库补偿清理失败 doc_id=%s", doc_id, exc_info=True)
+
+        if verdict["status"] == "update":
+            # 旧版本完好：状态回落即可
+            db.query(DocumentMeta).filter(DocumentMeta.id == doc_id).update({"status": "indexed"})
+        else:
+            # 新建失败：这一行不该存在，删掉，下次重新走 insert
+            db.query(DocumentMeta).filter(DocumentMeta.id == doc_id).delete()
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        db.commit()
+        raise HTTPException(500, f"文档处理失败: {e}")
+
+    # 保存文档状态
+    try:
+        mark_indexed(doc_id, content_hash, content, chunk_count, db)
+    except Exception:
+        db.rollback()
+        db.query(DocumentMeta).filter(DocumentMeta.id == doc_id).update({"status": "failed"})
+        db.commit()
+        raise HTTPException(500, "保存文档状态失败")
 
     return {
         "message": "上传成功",

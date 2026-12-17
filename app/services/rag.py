@@ -30,7 +30,6 @@ embeddings = DashScopeEmbeddings(
 _vectorstore = None
 _bm25 = None
 _all_chunks = []
-_upload_files = set()
 
 def _tokenize(text: str) -> List[str]:
     """
@@ -40,23 +39,6 @@ def _tokenize(text: str) -> List[str]:
     """
     return [w for w in jieba.lcut(text) if w.strip()]
 
-def _load_uploaded_sources():
-    """
-    从 Chroma 现有 metadata 加载已上传文件 source 列表
-    解决进程重启后 _uploaded_files 内存集合丢失的问题
-    """
-    global _upload_files
-    vectorstore = get_vectorstore()
-    try:
-        data = vectorstore.get()
-        metadatas = data.get("metadatas", []) if data else []
-        for meta in metadatas:
-            if meta and "source" in meta:
-                _upload_files.add(meta["source"])
-    except Exception:
-        pass
-
-
 def get_vectorstore():
     """获取或创建向量库"""
     global _vectorstore
@@ -65,8 +47,6 @@ def get_vectorstore():
             persist_directory=CHROMA_DIR,
             embedding_function=embeddings,
         )
-        # 启动时重建已上传文件集合
-        _load_uploaded_sources()
 
     return _vectorstore
 
@@ -84,7 +64,10 @@ def _build_bm25():
     tokenized_docs = [_tokenize(doc) for doc in documents]
     _bm25 = BM25Okapi(tokenized_docs)
 
-def process_document(file_path: str, source: str = None) -> int:
+def _prefix(doc_id: str, content_hash: str) -> str:
+    return f"{doc_id}:{content_hash[:12]}"
+
+def process_document(file_path: str, content_hash: str, doc_id: str, source: str = None) -> int:
     """
     处理文档: 加载 -> 切分 -> 存入向量库 + 重建BM25
     返回切分后的 chunk 数量
@@ -92,17 +75,12 @@ def process_document(file_path: str, source: str = None) -> int:
     - source: 文档来源标识 (如文件名)
     - 重复文件检查: 相同source不重复处理
     """
-    global _bm25, _upload_files
+    global _bm25 # , _upload_files
 
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"文件不存在: {file_path}")
 
-    doc_source = source or os.path.basename(file_path)
-    if doc_source in _upload_files:
-        return 0
-
-    loader = TextLoader(file_path, encoding="utf-8")
-    documents = loader.load()
+    documents = TextLoader(file_path, encoding="utf-8").load()
 
     if not documents or not documents[0].page_content.strip():
         return 0 # 空文档,不处理
@@ -114,20 +92,33 @@ def process_document(file_path: str, source: str = None) -> int:
     )
     chunks = splitter.split_documents(documents)
 
-    for chunk in chunks:
-        chunk.metadata["source"] = doc_source
+    for i, chunk in enumerate(chunks):
+        chunk.metadata.update({"doc_id": doc_id, "source": source, "chunk_index": i})
 
+    prefix = _prefix(doc_id, content_hash)
     vectorstore = get_vectorstore()
-    vectorstore.add_documents(chunks)
+    vectorstore.add_documents(
+        documents=chunks,
+        ids=[f"{prefix}:{i}" for i in range(len(chunks))]
+    )
 
     # 重建BM25索引
     _bm25 = None
-    _build_bm25()
-
-    # 记录已上传
-    _upload_files.add(doc_source)
 
     return len(chunks)
+
+def delete_stale_versions(doc_id: str, keep_hash: str) -> int:
+    """删掉该 doc_id 下不属于 keep_hash 版本的片段；keep_hash 传 "" 表示全删"""
+    vs = get_vectorstore()
+    keep = _prefix(doc_id, keep_hash) if keep_hash else None
+    all_ids = (vs.get(where={"doc_id": doc_id}) or {}).get("ids") or []
+    stale = [i for i in all_ids if keep is None or not i.startswith(keep)]
+    for k in range(0, len(stale), 1000):
+        vs.delete(ids=stale[k:k+1000])
+    if stale:
+        global _bm25
+        _bm25 = None
+    return len(stale)
 
 def _reciprocal_rank_fusion(vector_results: List[str], keyword_results: List[str], k: int = 60) -> List[str]:
     """
