@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from openai import APIError, APITimeoutError
 from sqlalchemy.orm import Session
+from langchain_core.messages import AIMessageChunk, ToolMessage
 
 import json
 import traceback
@@ -371,6 +372,7 @@ async def ask_knowledge(
     else:
         # 降级: 直接问LLM, 不强制404
         prompt = query
+        logger.warning("无相关文档，降级为直接问LLM")
 
     # 调用 LLM
     client = get_llm_client()
@@ -462,6 +464,10 @@ async def agent_chat(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent 执行失败: {e}")
 
+def _sse(data: str) -> str:
+    lines = data.splitlines() or [""]
+    return "".join(f"data: {line}\n" for line in lines) + "\n"
+
 @router.post("/agent/stream")
 async def agent_chat_stream(
         request: AgentRequest,
@@ -489,25 +495,44 @@ async def agent_chat_stream(
         # 深拷贝消息列表, 避免引用赋值意外修改原始状态
         all_messages = copy.deepcopy(list(messages)) # 复制一份用于保存
 
-        event_iter = iter(graph.stream({"messages": messages}, stream_mode="values"))
+        event_iter = iter(graph.stream({"messages": messages}, stream_mode=["messages", "values"]))
         while True:
-            event = await run_in_threadpool(_next_or_none, event_iter)
-            if event is None:
+            item = await run_in_threadpool(_next_or_none, event_iter)
+            if item is None:
                 break
 
-            last_msg = event["messages"][-1]
+            mode, data = item
 
-            # 工具调用
-            if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
-                for tc in last_msg.tool_calls:
-                    yield f"data: [调用工具] {tc['name']}({tc['args']})\n\n"
+            # 完整状态快照: 只用来更新记忆, 不推给前端
+            if mode == "values":
+                all_messages = copy.deepcopy(data["messages"])
+                continue
 
-            # 最终回答
-            elif hasattr(last_msg, "content") and last_msg.content:
-                yield f"data: {last_msg.content}\n\n"
+            # mode == "messages": data 是 (chunk, metadata)
+            chunk, metadata = data
 
-            # 更新完整消息列表 (深拷贝保存, 避免引用原始状态)
-            all_messages = copy.deepcopy(event["messages"])
+            # 工具结果: 不推正文, 给个简短状态即可
+            if isinstance(chunk, ToolMessage):
+                preview = (chunk.content or "")[:80]
+                yield _sse(f"[工具结果] {preview}")
+                continue
+
+            # LLM token 片段
+            if isinstance(chunk, AIMessageChunk):
+                # 带 tool_calls → LLM 正在决定调工具 (arguments 是分片累积的, 只在有 name 时推一次)
+                if chunk.tool_calls:
+                    for tc in chunk.tool_calls:
+                        if tc.get("name"):
+                            yield _sse(f"[调用工具] {tc['name']}({tc.get('args', '')})")
+                    continue
+                # 纯文本 token
+                if chunk.content:
+                    yield _sse(chunk.content)
+                continue
+
+            # 兜底
+            if getattr(chunk, "content", None):
+                yield _sse(chunk.content)
 
         yield "data: [DONE]\n\n"
 
